@@ -1,0 +1,8 @@
+runs/
+__pycache__/
+*.pyc
+*.tmp
+*.egg-info/
+runs/*/trainer.pid
+runs/*/stdout.log
+runs/*/.sync_head

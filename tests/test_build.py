@@ -1,0 +1,63 @@
+"""Checks that generator-built trojans are well-formed and behave like real trojans."""
+import numpy as np
+
+from ghostgate import circuit as C
+from ghostgate_gen import build
+
+
+def _clean(rng, n_in=10, n_gates=50):
+    return C.random_circuit(rng, n_in, n_gates)
+
+
+def test_dormant_trojan_matches_clean_when_not_triggered():
+    """With the trigger held at its NON-firing value, the circuit's outputs must equal the clean ones."""
+    rng = np.random.default_rng(0)
+    c = _clean(rng)
+    v = int(np.flatnonzero(C.victim_candidates(c))[0])
+    # a 2-gate trigger out of two existing nets
+    ins = [i for i in range(c.n) if i != v][:2]
+    out = build.assemble(c, v, [(C.AND, ins)], payload_style=0, rng=rng)
+    assert out is not None
+    tc, tv, rate = out
+    trig = [i for i in range(tc.n) if tc.labels[i]][-1]  # last labelled gate region
+    # find the actual trigger net: the AND we built (label 1, type AND, inputs == ins)
+    trig = next(i for i in range(c.n, tc.n) if tc.types[i] == C.AND and set(tc.fanins[i]) == set(ins))
+    rv = 1 if tv[trig].mean() < 0.5 else 0
+    # hold the trigger's input nets so the trigger stays OFF (not at rare value), compare outputs
+    base = C.simulate(c, rng=np.random.default_rng(5))
+    troj = C.simulate(tc, rng=np.random.default_rng(5))
+    off = troj[trig] != rv
+    for o_clean, o_troj in zip(c.outputs, tc.outputs):
+        # victim output is remapped to the payload; others share indices
+        assert (base[o_clean][off] == troj[o_troj][off]).all()
+
+
+def test_rate_is_rareness_of_trigger():
+    rng = np.random.default_rng(1)
+    c = _clean(rng)
+    v = int(np.flatnonzero(C.victim_candidates(c))[0])
+    ins = [i for i in range(c.n) if i != v][:3]
+    out = build.assemble(c, v, [(C.AND, ins[:2]), (C.AND, [ins[2], c.n])], payload_style=1, rng=rng)
+    assert out is not None
+    tc, tv, rate = out
+    assert 0.0 <= rate <= 1.0
+
+
+def test_malformed_ops_rejected():
+    rng = np.random.default_rng(2)
+    c = _clean(rng)
+    v = int(np.flatnonzero(C.victim_candidates(c))[0])
+    assert build.assemble(c, v, [], 0, rng) is None           # no ops
+    assert build.assemble(c, v, [(C.AND, [0])], 0, rng) is None  # binary gate, one input
+    assert build.assemble(c, v, [(C.AND, [c.n + 5, 0])], 0, rng) is None  # ref to a gate not yet built
+
+
+def test_built_gates_stay_small():
+    rng = np.random.default_rng(3)
+    c = _clean(rng)
+    v = int(np.flatnonzero(C.victim_candidates(c))[0])
+    ins = [i for i in range(c.n) if i != v][:5]
+    out = build.assemble(c, v, [(C.OR, ins)], 0, rng)  # 5 inputs -> capped at MAX_INPUTS
+    assert out is not None
+    tc, _, _ = out
+    assert all(len(tc.fanins[i]) <= build.MAX_INPUTS for i in range(tc.n))

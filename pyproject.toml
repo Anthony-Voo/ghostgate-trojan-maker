@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ghostgate_gen"
+version = "0.1.0"
+description = "Transformer trojan generator (red team) for the GhostGate self-play game"
+requires-python = ">=3.9"
+dependencies = [
+    "ghostgate @ git+https://github.com/Anthony-Voo/self-testing-model",
+    "ghostgate_cnn @ git+https://github.com/Anthony-Voo/CNN-model",
+    "ghostgate_rnn @ git+https://github.com/Anthony-Voo/RNN-model",
+    "torch>=2.2",
+    "numpy>=1.24",
+]
+
+[tool.setuptools]
+packages = ["ghostgate_gen"]
