@@ -21,6 +21,14 @@ Given a clean gate-level circuit it:
 Because the trigger is assembled gate-by-gate rather than chosen from a fixed template, it can invent
 trigger shapes the baseline attacker (`ghostgate.circuit.insert_trojan`'s four templates) can't express.
 
+## Only working trojans count
+
+A trojan is only scored if its trigger can provably fire (`ghostgate.sat.can_fire`, an exact
+circuit-SAT check). Early versions of this generator found a loophole: triggers built from
+contradictory conditions fire on 0% of inputs, which passed the "rare trigger" rule while being dead
+logic that can never do anything. Those now count as invalid with the largest penalty, and the
+earlier "fooling rate" results (93-100%) are void.
+
 ## How it learns
 
 Plain REINFORCE. For every trojan it makes, it is rewarded for being **missed by all three detectors**

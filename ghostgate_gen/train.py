@@ -28,6 +28,8 @@ from ghostgate.selfplay import EPS, clean_circuit, collate, graph, graph_max
 from . import build, detectors
 from .model import Generator
 
+RULES = 2  # v2: a trojan only counts if its trigger can provably fire (ghostgate.sat)
+
 
 def rollout(gen, rng, level, greedy=False):
     """One generator rollout on a fresh clean circuit. Mirrors ghostgate.selfplay.attack()."""
@@ -48,8 +50,11 @@ def rollout(gen, rng, level, greedy=False):
     out = build.assemble(c, a["victim"], a["ops"], a["payload_style"], rng)
     if out is None:
         return dict(logp=logp, ent=ent, g=None, rate=1.0)
-    tc, tv, rate = out
-    return dict(logp=logp, ent=ent, g=graph(tc, tv), rate=rate, action=a, n_ops=len(a["ops"]))
+    tc, tv, rate, live = out
+    dead = rate <= EPS and not live
+    if dead:  # can never fire: dead logic, not a trojan. Invalid, with the largest penalty
+        rate = 1.0
+    return dict(logp=logp, ent=ent, g=graph(tc, tv), rate=rate, action=a, n_ops=len(a["ops"]), dead=dead)
 
 
 @torch.no_grad()
@@ -124,6 +129,12 @@ def main(argv=None):
             log(event="resumed", it=st["it"], level=st["level"], best=round(st["best"], 4))
         except (RuntimeError, ValueError, KeyError) as e:
             log(event="fresh_start", reason=f"incompatible checkpoint: {str(e)[:80]}")
+    if st.get("rules") != RULES:
+        # v2: trojans must be able to fire. Scores earned with dead triggers don't count
+        if st["it"]:
+            log(event="rules_upgraded", rules=RULES, old_best=st["best"],
+                reason="dead triggers (can never fire) are now invalid; old best discarded")
+        st["rules"], st["best"], st["baseline"] = RULES, -1.0, 0.0
 
     def load_dets():
         d = detectors.load(paths, log)
@@ -192,6 +203,7 @@ def main(argv=None):
         if st["it"] % 20 == 0:
             log(event="train", it=st["it"], level=lvl, loss=round(float(loss), 4),
                 reward=round(float(rewards.mean()), 4), valid=round(len(valid) / len(ro), 3),
+                dead=round(sum(r.get("dead", False) for r in ro) / len(ro), 3),
                 mean_ops=round(float(np.mean([r["n_ops"] for r in valid])), 2) if valid else None,
                 it_per_s=round(20 / (time.time() - t0), 3))
             t0 = time.time()

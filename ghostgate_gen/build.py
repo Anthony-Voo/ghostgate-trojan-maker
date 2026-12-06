@@ -11,6 +11,7 @@ from __future__ import annotations
 import numpy as np
 
 from ghostgate import circuit as C
+from ghostgate.sat import can_fire
 
 # Gate types the generator may build a trigger from (indices into this list are the policy's actions).
 GATES = [C.AND, C.OR, C.NAND, C.NOR, C.XOR, C.XNOR, C.NOT]
@@ -22,8 +23,10 @@ def assemble(c, victim, ops, payload_style, rng, eps=None):
 
     ops: list of (gate_type, [refs]). A ref < c.n is an existing net; a ref >= c.n is the
          (ref - c.n)-th gate built earlier in this list. The last built gate is the trigger.
-    Returns (trojaned_circuit, sim_values, trigger_rate) or None if `ops` is malformed.
+    Returns (trojaned_circuit, sim_values, trigger_rate, live) or None if `ops` is malformed.
     trigger_rate = fraction of random vectors on which the trigger sits at its rare (firing) value.
+    live = some input really makes the trigger fire (proved by ghostgate.sat). A trigger whose
+    conditions contradict each other fires on 0% of inputs yet is dead logic, not a trojan.
     """
     if not ops:
         return None
@@ -88,4 +91,5 @@ def assemble(c, victim, ops, payload_style, rng, eps=None):
     outputs = [pay if o == victim else o for o in c.outputs]
     tc = C.Circuit(types, fanins, outputs, labels)
     tv = C.simulate(tc, rng=rng)
-    return tc, tv, rate
+    live = can_fire(tc, trig, rv) is True
+    return tc, tv, rate, live

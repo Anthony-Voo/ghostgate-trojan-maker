@@ -18,7 +18,7 @@ def test_dormant_trojan_matches_clean_when_not_triggered():
     ins = [i for i in range(c.n) if i != v][:2]
     out = build.assemble(c, v, [(C.AND, ins)], payload_style=0, rng=rng)
     assert out is not None
-    tc, tv, rate = out
+    tc, tv, rate, live = out
     trig = [i for i in range(tc.n) if tc.labels[i]][-1]  # last labelled gate region
     # find the actual trigger net: the AND we built (label 1, type AND, inputs == ins)
     trig = next(i for i in range(c.n, tc.n) if tc.types[i] == C.AND and set(tc.fanins[i]) == set(ins))
@@ -39,7 +39,7 @@ def test_rate_is_rareness_of_trigger():
     ins = [i for i in range(c.n) if i != v][:3]
     out = build.assemble(c, v, [(C.AND, ins[:2]), (C.AND, [ins[2], c.n])], payload_style=1, rng=rng)
     assert out is not None
-    tc, tv, rate = out
+    tc, tv, rate, live = out
     assert 0.0 <= rate <= 1.0
 
 
@@ -59,5 +59,17 @@ def test_built_gates_stay_small():
     ins = [i for i in range(c.n) if i != v][:5]
     out = build.assemble(c, v, [(C.OR, ins)], 0, rng)  # 5 inputs -> capped at MAX_INPUTS
     assert out is not None
-    tc, _, _ = out
+    tc, _, _, _ = out
     assert all(len(tc.fanins[i]) <= build.MAX_INPUTS for i in range(tc.n))
+
+
+def test_contradictory_trigger_is_not_live():
+    """AND(x, NOT x) can never be 1 and NOR(x, NOT x) never 1: rate 0, but dead, so not live."""
+    rng = np.random.default_rng(4)
+    c = _clean(rng)
+    v = int(np.flatnonzero(C.victim_candidates(c))[0])
+    x = next(i for i in range(c.n) if i != v and c.types[i] == C.PI)
+    out = build.assemble(c, v, [(C.NOT, [x]), (C.AND, [x, c.n])], payload_style=0, rng=rng)
+    assert out is not None
+    _, _, rate, live = out
+    assert rate == 0.0 and live is False
