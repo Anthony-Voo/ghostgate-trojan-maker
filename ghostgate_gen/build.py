@@ -18,7 +18,7 @@ GATES = [C.AND, C.OR, C.NAND, C.NOR, C.XOR, C.XNOR, C.NOT]
 MAX_INPUTS = 3  # keep built gates <=3 inputs, like ordinary gates in the design (no telltale wide gate)
 
 
-def assemble(c, victim, ops, payload_style, rng, eps=None):
+def assemble(c, victim, ops, payload_style, rng, eps=None, p1=None):
     """Build a trojan described by `ops` into circuit `c`.
 
     ops: list of (gate_type, [refs]). A ref < c.n is an existing net; a ref >= c.n is the
@@ -27,16 +27,30 @@ def assemble(c, victim, ops, payload_style, rng, eps=None):
     trigger_rate = fraction of random vectors on which the trigger sits at its rare (firing) value.
     live = some input really makes the trigger fire (proved by ghostgate.sat). A trigger whose
     conditions contradict each other fires on 0% of inputs yet is dead logic, not a trojan.
+    p1: if given (probability each existing net is 1), existing nets enter as rare literals: the net
+    itself when its rare value is 1, else an inverter on it. Then "AND of chosen nets" means "all at
+    their rare value": a rare condition, and a live one when the nets were rare together on some input.
     """
     if not ops:
         return None
     n0 = c.n
     types, fanins, labels = list(c.types), list(c.fanins), list(c.labels)
     built = []
+    lits = {}
+
+    def literal(r):
+        if p1 is None or p1[r] < 0.5:
+            return r
+        if r not in lits:  # one shared inverter per net
+            types.append(C.NOT)
+            fanins.append((r,))
+            labels.append(1)
+            lits[r] = len(types) - 1
+        return lits[r]
 
     def resolve(r):
         if r < n0:
-            return r
+            return literal(r)
         j = r - n0
         if j >= len(built):
             return None

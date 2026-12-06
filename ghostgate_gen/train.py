@@ -28,7 +28,7 @@ from ghostgate.selfplay import EPS, clean_circuit, collate, graph, graph_max
 from . import build, detectors
 from .model import Generator
 
-RULES = 2  # v2: a trojan only counts if its trigger can provably fire (ghostgate.sat)
+RULES = 3  # v2: a trojan only counts if its trigger can provably fire (ghostgate.sat). v3: score = success rate
 # Model input v2 adds the witness-hint column, so older generator checkpoints start fresh.
 
 
@@ -63,7 +63,7 @@ def rollout(gen, rng, level, greedy=False):
     a, logp, ent = gen.act(x, g["src"], g["dst"], vmask, allowed, greedy=greedy)
     if a is None:
         return dict(logp=logp, ent=ent, g=None, rate=1.0)
-    out = build.assemble(c, a["victim"], a["ops"], a["payload_style"], rng)
+    out = build.assemble(c, a["victim"], a["ops"], a["payload_style"], rng, p1=vals.mean(1))
     if out is None:
         return dict(logp=logp, ent=ent, g=None, rate=1.0)
     tc, tv, rate, live = out
@@ -245,16 +245,18 @@ def main(argv=None):
                     fooled[name] = round(float((zt <= thr).float().mean()), 3)  # missed by this detector
                     caught_any |= (zt > thr)
                 overall = round(float((~caught_any).float().mean()), 3)  # evaded ALL detectors at once
-            m = dict(valid_rate=round(len([r for r in ev if r["g"] is not None and r["rate"] <= EPS]) / len(ev), 3),
+            # success: share of ALL attempts that made a valid (live, rare) trojan missed by every detector.
+            # The score best.pt keeps; one lucky trojan out of 60 can't look like 100%.
+            success = round(float((~caught_any).sum()) / len(ev), 3) if vg else 0.0
+            m = dict(valid_rate=round(len(vg) / len(ev), 3), n_valid=len(vg), success=success,
                      fooled=fooled, fooled_all=overall,
                      mean_ops=round(float(np.mean([r["n_ops"] for r in ev if r.get("n_ops")])), 2)
                      if any(r.get("n_ops") for r in ev) else None)
-            improved = overall is not None and overall > st["best"]
+            improved = success > st["best"]
             if improved:
-                st["best"] = overall
+                st["best"] = success
                 checkpoint(ck_best)
-            log(event="eval", it=st["it"], level=lvl, **m, best=improved,
-                best_fooled_all=round(st["best"], 3))
+            log(event="eval", it=st["it"], level=lvl, **m, best=improved, best_success=round(st["best"], 3))
 
         if st["it"] % 50 == 0:
             checkpoint(ck_latest)
@@ -264,7 +266,7 @@ def main(argv=None):
     checkpoint(ck_latest)
     if sync:
         sync.maybe_push(st["it"], st["level"], force=True)
-    log(event="stopped", it=st["it"], level=st["level"], best_fooled_all=round(st["best"], 3))
+    log(event="stopped", it=st["it"], level=st["level"], best_success=round(st["best"], 3))
 
 
 if __name__ == "__main__":
