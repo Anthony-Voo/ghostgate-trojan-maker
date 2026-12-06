@@ -84,9 +84,9 @@ class Generator(nn.Module):
         idx = torch.nonzero(allowed, as_tuple=False).squeeze(-1)
         if idx.numel() < 2:
             return None, logp, ent
-        if idx.numel() > self.MAX_POOL:  # keep the rarest allowed nets (best raw material for a rare trigger)
-            rare = x[idx, self._RARE_COL]
-            idx = idx[torch.argsort(rare, descending=True)[: self.MAX_POOL]]
+        if idx.numel() > self.MAX_POOL:  # keep hinted nets first, then the rarest (best raw material for a rare trigger)
+            key = x[idx, self._RARE_COL] + (10.0 * x[idx, -1] if x.size(1) > C.NUM_FEATURES else 0.0)
+            idx = idx[torch.argsort(key, descending=True)[: self.MAX_POOL]]
 
         refs = idx.tolist()                 # ref id of each candidate (existing nets: their node index)
         emb = H[idx]                        # [m, d] candidate embeddings

@@ -29,6 +29,20 @@ from . import build, detectors
 from .model import Generator
 
 RULES = 2  # v2: a trojan only counts if its trigger can provably fire (ghostgate.sat)
+# Model input v2 adds the witness-hint column, so older generator checkpoints start fresh.
+
+
+def witness_hint(vals, rng, top=0.01):
+    """1.0 for nets at their rare value on one unusual simulated input: a vector picked from the 1% where
+    the most (and rarest) nets sit at their rare value at once. ANDing hinted nets gives a trigger that is
+    rare AND provably fires (on that vector); without the hint, combining rare conditions mostly gives
+    contradictions (dead) or triggers that fire too often. The policy is free to ignore it."""
+    p1 = vals.mean(1)
+    at_rare = vals == (p1 < 0.5)[:, None]
+    rare = np.minimum(p1, 1 - p1)
+    score = (at_rare * -np.log(np.maximum(rare, 1.0 / vals.shape[1]))[:, None]).sum(0)
+    cols = np.flatnonzero(score >= np.quantile(score, 1 - top))
+    return torch.from_numpy(at_rare[:, int(rng.choice(cols))].astype(np.float32))
 
 
 def rollout(gen, rng, level, greedy=False):
@@ -38,13 +52,15 @@ def rollout(gen, rng, level, greedy=False):
     g = graph(c, vals)
     fo = c.fanouts()
     vmask = torch.from_numpy(C.victim_candidates(c, fo))
+    hint = witness_hint(vals, rng)
 
     def allowed(v):
         m = torch.ones(c.n, dtype=torch.bool)
         m[list(C.fanout_cone(c, v, fo))] = False
         return m
 
-    a, logp, ent = gen.act(g["x"], g["src"], g["dst"], vmask, allowed, greedy=greedy)
+    x = torch.cat([g["x"], hint[:, None]], 1)  # generator-only extra input (detectors never see it)
+    a, logp, ent = gen.act(x, g["src"], g["dst"], vmask, allowed, greedy=greedy)
     if a is None:
         return dict(logp=logp, ent=ent, g=None, rate=1.0)
     out = build.assemble(c, a["victim"], a["ops"], a["payload_style"], rng)
@@ -106,7 +122,7 @@ def main(argv=None):
         if getattr(args, k):
             paths[k] = getattr(args, k)
 
-    gen = Generator(C.NUM_FEATURES, args.dim, args.heads, args.layers)
+    gen = Generator(C.NUM_FEATURES + 1, args.dim, args.heads, args.layers)  # + witness hint column
     opt = torch.optim.Adam(gen.parameters(), lr=args.lr)
     st = dict(it=0, level=args.level, best=-1.0, baseline=0.0,
               run_id=uuid.uuid4().hex[:8], host=socket.gethostname())
@@ -128,7 +144,10 @@ def main(argv=None):
             st = ck["state"]
             log(event="resumed", it=st["it"], level=st["level"], best=round(st["best"], 4))
         except (RuntimeError, ValueError, KeyError) as e:
-            log(event="fresh_start", reason=f"incompatible checkpoint: {str(e)[:80]}")
+            # new model shape: fresh generator, but keep counting iterations from the old run so the
+            # GitHub backup (further along) is replaced instead of refused
+            st["it"] = ck.get("state", {}).get("it", 0)
+            log(event="fresh_start", reason=f"incompatible checkpoint: {str(e)[:80]}", it=st["it"])
     if st.get("rules") != RULES:
         # v2: trojans must be able to fire. Scores earned with dead triggers don't count
         if st["it"]:
