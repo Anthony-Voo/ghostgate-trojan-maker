@@ -28,8 +28,11 @@ from ghostgate.selfplay import EPS, clean_circuit, collate, graph, graph_max
 from . import build, detectors, expert
 from .model import Generator
 
-RULES = 4  # v2: a trojan only counts if its trigger can provably fire (ghostgate.sat). v3: score = success rate.
-# v4: attacks the GNN + CNN only (by default), after an imitation phase on expert trojans
+RULES = 5  # v2: a trojan only counts if its trigger can provably fire (ghostgate.sat). v3: score = success rate.
+# v4: attacks the GNN + CNN only (by default), after an imitation phase on expert trojans.
+# v5: weights are re-initialized on a rules change. v4 runs could inherit parts of an older, incompatible
+# model (load_state_dict copies every matching tensor before raising), whose extreme logits made the
+# imitation loss ~1e34 from the first step, so they never learned.
 # Model input v2 adds the witness-hint column, so older generator checkpoints start fresh.
 
 
@@ -204,6 +207,8 @@ def main(argv=None):
             st = ck["state"]
             log(event="resumed", it=st["it"], level=st["level"], best=round(st["best"], 4))
         except (RuntimeError, ValueError, KeyError) as e:
+            gen = Generator(C.NUM_FEATURES + 1, args.dim, args.heads, args.layers)  # discard partial load
+            opt = torch.optim.Adam(gen.parameters(), lr=args.lr)
             # new model shape: fresh generator, but keep counting iterations from the old run so the
             # GitHub backup (further along) is replaced instead of refused
             st["it"] = ck.get("state", {}).get("it", 0)
@@ -212,8 +217,12 @@ def main(argv=None):
         # v2: trojans must be able to fire. Scores earned with dead triggers don't count
         if st["it"]:
             log(event="rules_upgraded", rules=RULES, old_best=st["best"],
-                reason="dead triggers (can never fire) are now invalid; old best discarded")
+                reason="training rules changed: fresh weights, imitation phase restarts, old best discarded")
         st["rules"], st["best"], st["baseline"] = RULES, -1.0, 0.0
+        # fresh weights and a fresh imitation phase; the iteration count keeps going so GitHub sync works
+        gen = Generator(C.NUM_FEATURES + 1, args.dim, args.heads, args.layers)
+        opt = torch.optim.Adam(gen.parameters(), lr=args.lr)
+        st["bc_it"] = 0
     st.setdefault("bc_it", 0)
 
     def load_dets():
@@ -270,7 +279,7 @@ def main(argv=None):
             # phase 1: imitation -- learn to build valid (live, rare) trojans from the expert
             st["bc_it"] += 1
             loss, nd = imitation(gen, rng, lvl, args.bc_batch)
-            if loss is not None:
+            if loss is not None and torch.isfinite(loss):
                 opt.zero_grad(); loss.backward()
                 torch.nn.utils.clip_grad_norm_(gen.parameters(), 1.0); opt.step()
             if st["it"] % 20 == 0:
@@ -320,8 +329,9 @@ def main(argv=None):
                 nll, _ = imitation(gen, rng, lvl, max(1, args.bc_batch // 4))
                 if nll is not None:
                     loss = loss + args.bc_coef * nll
-            opt.zero_grad(); loss.backward()
-            torch.nn.utils.clip_grad_norm_(gen.parameters(), 1.0); opt.step()
+            if torch.isfinite(loss):
+                opt.zero_grad(); loss.backward()
+                torch.nn.utils.clip_grad_norm_(gen.parameters(), 1.0); opt.step()
 
             if st["it"] % 20 == 0:
                 log(event="train", it=st["it"], level=lvl, loss=round(float(loss), 4),
