@@ -251,7 +251,7 @@ def main(argv=None):
             ro = []
             with torch.no_grad():
                 for i in range(args.design_tries):
-                    ro.append(rollout(gen, rng, st["level"], greedy=(i == 0), ctx=ctx))
+                    ro.append(rollout(gen, rng, st["level"], ctx=ctx))
             vg = [r["g"] for r in ro if r["g"] is not None and r["rate"] <= EPS]
             missed, fooled = judge(dets, vg) if vg else (torch.zeros(0, dtype=torch.bool), {})
             out[name] = dict(valid=round(len(vg) / len(ro), 3),
@@ -339,7 +339,8 @@ def main(argv=None):
         if st["it"] % args.eval_every == 0:
             gen.eval()
             with torch.no_grad():
-                ev = [rollout(gen, rng, lvl, greedy=True) for _ in range(60)]
+                ev = [rollout(gen, rng, lvl) for _ in range(60)]  # sampled, like real use: greedy argmax
+                # repeats one pointer choice and badly understates what the policy makes
             gen.train()
             vg = [r["g"] for r in ev if r["g"] is not None and r["rate"] <= EPS]
             fooled = {}
