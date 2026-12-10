@@ -62,9 +62,19 @@ class Generator(nn.Module):
         self.combine = mlp(2 * d, d)     # embedding for a freshly built gate (from its type + inputs)
         self.payload = mlp(2 * d, 4)
 
-    def act(self, x, src, dst, victim_mask, allowed_fn, greedy=False):
+    def pool(self, x, idx):
+        """Candidate trigger inputs among allowed nets `idx`: hinted nets first, then the rarest."""
+        if idx.numel() > self.MAX_POOL:
+            key = x[idx, self._RARE_COL] + (10.0 * x[idx, -1] if x.size(1) > C.NUM_FEATURES else 0.0)
+            idx = idx[torch.argsort(key, descending=True)[: self.MAX_POOL]]
+        return idx
+
+    def act(self, x, src, dst, victim_mask, allowed_fn, greedy=False, forced=None):
         """Returns (action dict or None, log_prob, entropy).
-        action = {victim, ops, payload_style} in the format build.assemble expects."""
+        action = {victim, ops, payload_style} in the format build.assemble expects.
+        forced: optional list of decisions (in the order this method makes them) to replay instead of
+        sampling -- used to score an expert demonstration (imitation learning). See expert.py."""
+        forced = iter(forced) if forced is not None else None
         H = self.enc(x, src, dst)
         n0 = x.size(0)
         g = H.mean(0)
@@ -74,7 +84,10 @@ class Generator(nn.Module):
         def pick(logits):
             nonlocal logp, ent
             d = Categorical(logits=logits)
-            a = logits.argmax() if greedy else d.sample()
+            if forced is not None:
+                a = torch.tensor(next(forced))
+            else:
+                a = logits.argmax() if greedy else d.sample()
             logp = logp + d.log_prob(a)
             ent = ent + d.entropy()
             return int(a)
@@ -84,10 +97,7 @@ class Generator(nn.Module):
         idx = torch.nonzero(allowed, as_tuple=False).squeeze(-1)
         if idx.numel() < 2:
             return None, logp, ent
-        if idx.numel() > self.MAX_POOL:  # keep hinted nets first, then the rarest (best raw material for a rare trigger)
-            key = x[idx, self._RARE_COL] + (10.0 * x[idx, -1] if x.size(1) > C.NUM_FEATURES else 0.0)
-            idx = idx[torch.argsort(key, descending=True)[: self.MAX_POOL]]
-
+        idx = self.pool(x, idx)
         refs = idx.tolist()                 # ref id of each candidate (existing nets: their node index)
         emb = H[idx]                        # [m, d] candidate embeddings
         cur = H[v]

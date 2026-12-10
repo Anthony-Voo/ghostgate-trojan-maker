@@ -2,7 +2,7 @@
 
 A fourth GhostGate model, and the only one that plays **offense**. The GNN, CNN and RNN are
 *detectors* that learn to find hidden hardware trojans. This model is a **generator**: it learns to
-*create* trojans and hide them from all three detectors at once.
+*create* trojans and hide them from the detectors (by default the GNN and CNN).
 
 ## What it does
 
@@ -31,14 +31,43 @@ earlier "fooling rate" results (93-100%) are void.
 
 ## How it learns
 
-Plain REINFORCE. For every trojan it makes, it is rewarded for being **missed by all three detectors**
-while keeping the trigger rare. It does **not** change the detectors — it's a pure probe (red team).
-The three detectors are loaded frozen from their checkpoints and **reloaded every eval**, so as they
-keep training the generator keeps chasing the current versions.
+Two phases:
+
+1. **Imitation** (`--bc-iters`, default 3000). Learning from scratch, the generator almost never found a
+   trigger that is both rare and able to fire: on the CSAW Challenge 2/3 netlists the Dec 6 checkpoint made
+   **0 valid trojans in 200 tries** (95% fired too often, 5% could never fire). So it first copies an
+   *expert* (`ghostgate_gen/expert.py`) that builds valid trojans by construction: take the simulated input
+   vector behind the generator's hint column, where many nets sit at their rare value at once, and AND those
+   nets together, rarest first, until the combination is rare enough. Every chosen net is at its rare value
+   on that vector, so the trigger provably fires there, and each extra net makes it rarer.
+2. **RL** (REINFORCE). For every trojan it makes, it is rewarded for being **missed by every detector**
+   while keeping the trigger rare. A small imitation term (`--bc-coef`, default 0.2) stays on so it can't
+   forget how to build valid trojans while it learns to hide them.
+
+It does **not** change the detectors — it's a pure probe (red team). By default it attacks the **GNN and
+CNN** (`--detectors gnn,cnn`; add `rnn` to include it). They are loaded frozen from their checkpoints and
+reloaded every `--reload-every` iterations, so as they keep training the generator keeps chasing them.
 
 Each eval reports, per detector, the **fooling rate** — how often the generator's trojans slip past
 that detector's own calibrated cutoff — plus `fooled_all`, the fraction that evade *every* detector at
 once (the real score, and what `best.pt` maximizes).
+
+## Real designs
+
+`designs/` holds gate-level netlists of real hardware from the CSAW'26 finals challenges (synthesized from
+the public challenge RTL with yosys, see `tools/yosys_json_to_bench.py`):
+
+| File | Design | Gates |
+|---|---|---|
+| `csaw_c1_crypto_core.bench` | Challenge 1 S-box crypto core (clean) | 5.7k |
+| `csaw_c2_ascon_engine.bench` | Challenge 2 Ascon cipher engine | 11k |
+| `csaw_c3_fir_audio_top.bench` | Challenge 3 63-tap FIR audio filter | 10.5k |
+
+Every `--design-every` iterations the generator attacks each of them `--design-tries` times and logs a
+`design_eval` line: `valid` (live and rare), `dead`, `too_often`, `success` (valid AND missed by every
+detector) and per-detector `fooled`. Training itself stays on small random circuits (full self-attention
+over a 10k-gate design is too slow to train on), so this measures how well it carries over to real chips.
+Drop any other `.bench` into `designs/` (or pass `--designs DIR`) to test on it too.
 
 ## Install
 
@@ -67,6 +96,7 @@ By default it attacks the `best.pt` of each sibling repo laid out next to this o
 python -m ghostgate_gen.train --run-dir runs/default --git-sync --threads 6
 ```
 
+An older `runs/default/latest.pt` is reused (same model shape) and goes through the imitation phase first.
 Point it at specific checkpoints with `--gnn PATH --cnn PATH --rnn PATH`. `--git-sync` backs up to the
 `checkpoints` branch every 30 minutes and resumes from it (same mechanism as the detectors).
 

@@ -25,10 +25,11 @@ from ghostgate import circuit as C
 from ghostgate.gitsync import GitSync
 from ghostgate.selfplay import EPS, clean_circuit, collate, graph, graph_max
 
-from . import build, detectors
+from . import build, detectors, expert
 from .model import Generator
 
-RULES = 3  # v2: a trojan only counts if its trigger can provably fire (ghostgate.sat). v3: score = success rate
+RULES = 4  # v2: a trojan only counts if its trigger can provably fire (ghostgate.sat). v3: score = success rate.
+# v4: attacks the GNN + CNN only (by default), after an imitation phase on expert trojans
 # Model input v2 adds the witness-hint column, so older generator checkpoints start fresh.
 
 
@@ -45,22 +46,31 @@ def witness_hint(vals, rng, top=0.01):
     return torch.from_numpy(at_rare[:, int(rng.choice(cols))].astype(np.float32))
 
 
-def rollout(gen, rng, level, greedy=False):
-    """One generator rollout on a fresh clean circuit. Mirrors ghostgate.selfplay.attack()."""
-    c = clean_circuit(rng, level)
-    vals = C.simulate(c, rng=rng)
+def prepare(c, rng, vals=None):
+    """Everything the generator (and the expert) needs to attack circuit `c`."""
+    vals = C.simulate(c, rng=rng) if vals is None else vals
     g = graph(c, vals)
     fo = c.fanouts()
-    vmask = torch.from_numpy(C.victim_candidates(c, fo))
-    hint = witness_hint(vals, rng)
 
     def allowed(v):
         m = torch.ones(c.n, dtype=torch.bool)
         m[list(C.fanout_cone(c, v, fo))] = False
         return m
 
-    x = torch.cat([g["x"], hint[:, None]], 1)  # generator-only extra input (detectors never see it)
-    a, logp, ent = gen.act(x, g["src"], g["dst"], vmask, allowed, greedy=greedy)
+    return dict(c=c, vals=vals, g=g, vmask=torch.from_numpy(C.victim_candidates(c, fo)), allowed=allowed)
+
+
+def with_hint(ctx, rng):
+    hint = witness_hint(ctx["vals"], rng)
+    return torch.cat([ctx["g"]["x"], hint[:, None]], 1), hint.numpy() > 0  # hint: generator-only input
+
+
+def rollout(gen, rng, level, greedy=False, ctx=None):
+    """One generator rollout on a fresh clean circuit (or on `ctx`). Mirrors ghostgate.selfplay.attack()."""
+    ctx = ctx or prepare(clean_circuit(rng, level), rng)
+    c, vals, g = ctx["c"], ctx["vals"], ctx["g"]
+    x, _ = with_hint(ctx, rng)
+    a, logp, ent = gen.act(x, g["src"], g["dst"], ctx["vmask"], ctx["allowed"], greedy=greedy)
     if a is None:
         return dict(logp=logp, ent=ent, g=None, rate=1.0)
     out = build.assemble(c, a["victim"], a["ops"], a["payload_style"], rng, p1=vals.mean(1))
@@ -71,6 +81,44 @@ def rollout(gen, rng, level, greedy=False):
     if dead:  # can never fire: dead logic, not a trojan. Invalid, with the largest penalty
         rate = 1.0
     return dict(logp=logp, ent=ent, g=graph(tc, tv), rate=rate, action=a, n_ops=len(a["ops"]), dead=dead)
+
+
+def imitation(gen, rng, level, n):
+    """Behaviour-cloning loss on up to n expert trojans (valid by construction). Returns (loss, n_demos)."""
+    logps = []
+    for _ in range(n):
+        ctx = prepare(clean_circuit(rng, level), rng)
+        x, at_w = with_hint(ctx, rng)
+        d = expert.demo(gen, ctx["c"], ctx["vals"], x, at_w, ctx["vmask"], ctx["allowed"], rng, EPS)
+        if d is None:
+            continue
+        _, logp, _ = gen.act(x, ctx["g"]["src"], ctx["g"]["dst"], ctx["vmask"], ctx["allowed"], forced=d[0])
+        logps.append(logp)
+    if not logps:
+        return None, 0
+    return -torch.stack(logps).mean(), len(logps)
+
+
+def load_designs(path, rng):
+    """Real gate-level designs (.bench) to test the generator on, e.g. the CSAW challenge netlists."""
+    out = {}
+    if path and os.path.isdir(path):
+        for f in sorted(os.listdir(path)):
+            if f.endswith(".bench"):
+                out[f[:-6]] = prepare(C.parse_bench(open(os.path.join(path, f)).read()), rng)
+    return out
+
+
+@torch.no_grad()
+def judge(dets, gs):
+    """[n] bool: trojan missed by every detector (no trojan gate above that detector's cutoff)."""
+    caught_any = torch.zeros(len(gs), dtype=torch.bool)
+    fooled = {}
+    for name, (det, thr) in dets.items():
+        zt, _ = detector_margins(det, thr, gs)
+        fooled[name] = round(float((zt <= thr).float().mean()), 3)
+        caught_any |= zt > thr
+    return ~caught_any, fooled
 
 
 @torch.no_grad()
@@ -102,6 +150,16 @@ def main(argv=None):
     ap.add_argument("--gnn", default=None, help="GNN detector checkpoint (default: ../self-testing-model/.../best.pt)")
     ap.add_argument("--cnn", default=None)
     ap.add_argument("--rnn", default=None)
+    ap.add_argument("--detectors", default="gnn,cnn", help="which detectors to attack (gnn,cnn,rnn)")
+    ap.add_argument("--bc-iters", type=int, default=3000,
+                    help="imitation-only iterations on expert trojans before RL starts")
+    ap.add_argument("--bc-batch", type=int, default=16, help="expert demos per imitation step")
+    ap.add_argument("--bc-coef", type=float, default=0.2,
+                    help="weight of the imitation loss kept during RL (so it can't forget how to make valid trojans)")
+    ap.add_argument("--designs", default=None,
+                    help="folder of real .bench netlists to test on (default: designs/ in this repo)")
+    ap.add_argument("--design-every", type=int, default=1000)
+    ap.add_argument("--design-tries", type=int, default=20)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--git-sync", action="store_true")
     ap.add_argument("--sync-every-min", type=float, default=30.0)
@@ -121,6 +179,8 @@ def main(argv=None):
     for k in ("gnn", "cnn", "rnn"):
         if getattr(args, k):
             paths[k] = getattr(args, k)
+    want = [k.strip() for k in args.detectors.split(",") if k.strip()]
+    paths = {k: paths[k] for k in want}
 
     gen = Generator(C.NUM_FEATURES + 1, args.dim, args.heads, args.layers)  # + witness hint column
     opt = torch.optim.Adam(gen.parameters(), lr=args.lr)
@@ -154,6 +214,7 @@ def main(argv=None):
             log(event="rules_upgraded", rules=RULES, old_best=st["best"],
                 reason="dead triggers (can never fire) are now invalid; old best discarded")
         st["rules"], st["best"], st["baseline"] = RULES, -1.0, 0.0
+    st.setdefault("bc_it", 0)
 
     def load_dets():
         d = detectors.load(paths, log)
@@ -178,54 +239,99 @@ def main(argv=None):
     rng = np.random.default_rng(args.seed + st["it"])
     torch.manual_seed(args.seed + st["it"])
     random.seed(args.seed + st["it"])
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    designs = load_designs(args.designs or os.path.join(here, "designs"), np.random.default_rng(args.seed))
+    if designs:
+        log(event="designs_loaded", designs={k: v["c"].n for k, v in designs.items()})
+
+    def design_eval():
+        gen.eval()
+        out = {}
+        for name, ctx in designs.items():
+            ro = []
+            with torch.no_grad():
+                for i in range(args.design_tries):
+                    ro.append(rollout(gen, rng, st["level"], greedy=(i == 0), ctx=ctx))
+            vg = [r["g"] for r in ro if r["g"] is not None and r["rate"] <= EPS]
+            missed, fooled = judge(dets, vg) if vg else (torch.zeros(0, dtype=torch.bool), {})
+            out[name] = dict(valid=round(len(vg) / len(ro), 3),
+                             dead=round(sum(r.get("dead", False) for r in ro) / len(ro), 3),
+                             too_often=round(sum(r["g"] is not None and r["rate"] > EPS for r in ro) / len(ro), 3),
+                             success=round(float(missed.sum()) / len(ro), 3), fooled=fooled)
+        gen.train()
+        log(event="design_eval", it=st["it"], **out)
+
     t0 = time.time()
 
     while not stop["flag"] and (args.max_iters == 0 or st["it"] < args.max_iters):
         st["it"] += 1
         lvl = st["level"]
-        ro = [rollout(gen, rng, lvl) for _ in range(args.batch)]
-        valid = [r for r in ro if r["g"] is not None and r["rate"] <= EPS]
-
-        rewards = torch.full((len(ro),), -1.0)
-        evinfo = {}
-        if valid:
-            gs = [r["g"] for r in valid]
-            evade_per_det = []
-            for name, (det, thr) in dets.items():
-                zt, zc = detector_margins(det, thr, gs)
-                ev = 0.5 * torch.sigmoid(-(zt - thr) / args.reward_temp) \
-                    + 0.5 * torch.sigmoid((zc - zt) / args.reward_temp)
-                evade_per_det.append(ev)
-                evinfo[name] = float((zt <= thr).float().mean())  # fooled: most-suspect gate under the cutoff
-            evade = torch.stack(evade_per_det).mean(0)  # reward evading all detectors at once
-            vi = 0
-            for i, r in enumerate(ro):
-                if r["g"] is None:
-                    continue
-                if r["rate"] <= EPS:
-                    rewards[i] = evade[vi]; vi += 1
-                else:
-                    rewards[i] = -0.5 - 0.5 * min(1.0, math.log10(r["rate"] / EPS) / 3)
+        if st["bc_it"] < args.bc_iters:
+            # phase 1: imitation -- learn to build valid (live, rare) trojans from the expert
+            st["bc_it"] += 1
+            loss, nd = imitation(gen, rng, lvl, args.bc_batch)
+            if loss is not None:
+                opt.zero_grad(); loss.backward()
+                torch.nn.utils.clip_grad_norm_(gen.parameters(), 1.0); opt.step()
+            if st["it"] % 20 == 0:
+                log(event="imitate", it=st["it"], bc_it=st["bc_it"], of=args.bc_iters,
+                    nll=round(float(loss), 3) if loss is not None else None, demos=nd,
+                    it_per_s=round(20 / (time.time() - t0), 3))
+                t0 = time.time()
+            if st["bc_it"] == args.bc_iters:
+                st["best"], st["baseline"] = -1.0, 0.0
+                log(event="imitation_done", it=st["it"], msg="switching to RL against the detectors")
         else:
-            for i, r in enumerate(ro):
-                if r["g"] is not None and r["rate"] > EPS:
-                    rewards[i] = -0.5 - 0.5 * min(1.0, math.log10(r["rate"] / EPS) / 3)
+            ro = [rollout(gen, rng, lvl) for _ in range(args.batch)]
+            valid = [r for r in ro if r["g"] is not None and r["rate"] <= EPS]
 
-        adv = (rewards - st["baseline"]) / (rewards.std() + 0.1)
-        st["baseline"] = 0.95 * st["baseline"] + 0.05 * float(rewards.mean())
-        logps = torch.stack([r["logp"] for r in ro])
-        ents = torch.stack([r["ent"] for r in ro])
-        loss = -(adv * logps).mean() - args.ent_coef * ents.mean()
-        opt.zero_grad(); loss.backward()
-        torch.nn.utils.clip_grad_norm_(gen.parameters(), 1.0); opt.step()
+            rewards = torch.full((len(ro),), -1.0)
+            evinfo = {}
+            if valid:
+                gs = [r["g"] for r in valid]
+                evade_per_det = []
+                for name, (det, thr) in dets.items():
+                    zt, zc = detector_margins(det, thr, gs)
+                    ev = 0.5 * torch.sigmoid(-(zt - thr) / args.reward_temp) \
+                        + 0.5 * torch.sigmoid((zc - zt) / args.reward_temp)
+                    evade_per_det.append(ev)
+                    evinfo[name] = float((zt <= thr).float().mean())  # fooled: most-suspect gate under the cutoff
+                evade = torch.stack(evade_per_det).mean(0)  # reward evading all detectors at once
+                vi = 0
+                for i, r in enumerate(ro):
+                    if r["g"] is None:
+                        continue
+                    if r["rate"] <= EPS:
+                        rewards[i] = evade[vi]; vi += 1
+                    else:
+                        rewards[i] = -0.5 - 0.5 * min(1.0, math.log10(r["rate"] / EPS) / 3)
+            else:
+                for i, r in enumerate(ro):
+                    if r["g"] is not None and r["rate"] > EPS:
+                        rewards[i] = -0.5 - 0.5 * min(1.0, math.log10(r["rate"] / EPS) / 3)
 
-        if st["it"] % 20 == 0:
-            log(event="train", it=st["it"], level=lvl, loss=round(float(loss), 4),
-                reward=round(float(rewards.mean()), 4), valid=round(len(valid) / len(ro), 3),
-                dead=round(sum(r.get("dead", False) for r in ro) / len(ro), 3),
-                mean_ops=round(float(np.mean([r["n_ops"] for r in valid])), 2) if valid else None,
-                it_per_s=round(20 / (time.time() - t0), 3))
-            t0 = time.time()
+            adv = (rewards - st["baseline"]) / (rewards.std() + 0.1)
+            st["baseline"] = 0.95 * st["baseline"] + 0.05 * float(rewards.mean())
+            logps = torch.stack([r["logp"] for r in ro])
+            ents = torch.stack([r["ent"] for r in ro])
+            loss = -(adv * logps).mean() - args.ent_coef * ents.mean()
+            nll = None
+            if args.bc_coef > 0:  # keep a little imitation so RL can't forget how to build valid trojans
+                nll, _ = imitation(gen, rng, lvl, max(1, args.bc_batch // 4))
+                if nll is not None:
+                    loss = loss + args.bc_coef * nll
+            opt.zero_grad(); loss.backward()
+            torch.nn.utils.clip_grad_norm_(gen.parameters(), 1.0); opt.step()
+
+            if st["it"] % 20 == 0:
+                log(event="train", it=st["it"], level=lvl, loss=round(float(loss), 4),
+                    reward=round(float(rewards.mean()), 4), valid=round(len(valid) / len(ro), 3),
+                    nll=round(float(nll), 3) if nll is not None else None,
+                    fooled={k: round(v, 3) for k, v in evinfo.items()},
+                    dead=round(sum(r.get("dead", False) for r in ro) / len(ro), 3),
+                    mean_ops=round(float(np.mean([r["n_ops"] for r in valid])), 2) if valid else None,
+                    it_per_s=round(20 / (time.time() - t0), 3))
+                t0 = time.time()
 
         if args.reload_every and st["it"] % args.reload_every == 0:
             dets = load_dets()
@@ -257,6 +363,9 @@ def main(argv=None):
                 st["best"] = success
                 checkpoint(ck_best)
             log(event="eval", it=st["it"], level=lvl, **m, best=improved, best_success=round(st["best"], 3))
+
+        if designs and args.design_every and st["it"] % args.design_every == 0:
+            design_eval()
 
         if st["it"] % 50 == 0:
             checkpoint(ck_latest)

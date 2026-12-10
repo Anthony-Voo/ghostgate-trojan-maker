@@ -73,3 +73,28 @@ def test_contradictory_trigger_is_not_live():
     assert out is not None
     _, _, rate, live = out
     assert rate == 0.0 and live is False
+
+
+def test_expert_trojans_are_valid_and_replayable():
+    """Imitation targets must be real trojans (live + rare), and the generator must replay them exactly."""
+    import torch
+    from ghostgate.selfplay import EPS, clean_circuit
+    from ghostgate_gen import expert
+    from ghostgate_gen.model import Generator
+    from ghostgate_gen.train import prepare, with_hint
+
+    rng = np.random.default_rng(3)
+    gen = Generator(C.NUM_FEATURES + 1, d=32, heads=2, layers=1)
+    got = 0
+    for _ in range(12):
+        ctx = prepare(clean_circuit(rng, 2), rng)
+        x, at_w = with_hint(ctx, rng)
+        d = expert.demo(gen, ctx["c"], ctx["vals"], x, at_w, ctx["vmask"], ctx["allowed"], rng, EPS)
+        if d is None:
+            continue
+        got += 1
+        forced, act, (tc, tv) = d
+        with torch.no_grad():
+            a, logp, _ = gen.act(x, ctx["g"]["src"], ctx["g"]["dst"], ctx["vmask"], ctx["allowed"], forced=forced)
+        assert a == act and torch.isfinite(logp)
+    assert got >= 6
