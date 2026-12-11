@@ -16,6 +16,8 @@ from ghostgate.sat import can_fire
 # Gate types the generator may build a trigger from (indices into this list are the policy's actions).
 GATES = [C.AND, C.OR, C.NAND, C.NOR, C.XOR, C.XNOR, C.NOT]
 MAX_INPUTS = 3  # keep built gates <=3 inputs, like ordinary gates in the design (no telltale wide gate)
+RECHECK_BELOW = 4e-3  # a trigger rate at or under this is re-measured on more vectors before it is trusted
+RECHECK_ROUNDS = 8    # ... on this many batches of ghostgate.circuit.N_VECTORS in total
 
 
 def assemble(c, victim, ops, payload_style, rng, eps=None, p1=None):
@@ -82,6 +84,16 @@ def assemble(c, victim, ops, payload_style, rng, eps=None, p1=None):
     p1 = float(pv[trig].mean())
     rv = 1 if p1 < 0.5 else 0           # the value the trigger takes when the trojan fires
     rate = min(p1, 1.0 - p1)
+    if rate <= RECHECK_BELOW:
+        # Near the rarity limit one batch of 4096 vectors is too coarse (the limit is ~4 firings): on the
+        # CSAW designs it passed triggers that an 8x larger sample showed fire too often (logged 95-100%
+        # valid, really 65-80%). Re-measure anything that looks rare on RECHECK_ROUNDS x as many vectors.
+        hits, total = int((pv[trig] == rv).sum()), pv.shape[1]
+        for _ in range(RECHECK_ROUNDS - 1):
+            more = C.simulate(probe, rng=rng)
+            hits += int((more[trig] == rv).sum())
+            total += more.shape[1]
+        rate = hits / total
 
     def add(t, fi):
         types.append(t)

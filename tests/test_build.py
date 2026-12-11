@@ -98,3 +98,17 @@ def test_expert_trojans_are_valid_and_replayable():
             a, logp, _ = gen.act(x, ctx["g"]["src"], ctx["g"]["dst"], ctx["vmask"], ctx["allowed"], forced=forced)
         assert a == act and torch.isfinite(logp)
     assert got >= 6
+
+
+def test_rare_trigger_rate_uses_the_larger_sample():
+    """A trigger that looks rare is re-measured on RECHECK_ROUNDS batches, so its rate has finer steps
+    than one batch can give (multiples of 1/N_VECTORS)."""
+    rng = np.random.default_rng(7)
+    c = C.random_circuit(rng, 24, 60)
+    pis = [i for i in range(c.n) if c.types[i] == C.PI][:9]
+    v = int(np.flatnonzero(C.victim_candidates(c))[-1])
+    ops = [(C.AND, pis[:3]), (C.AND, [c.n, pis[3], pis[4]]), (C.AND, [c.n + 1, pis[5], pis[6]]),
+           (C.AND, [c.n + 2, pis[7], pis[8]])]  # AND of 9 inputs: fires on 1/512 of vectors
+    tc, tv, rate, live = build.assemble(c, v, ops, 0, rng)
+    assert live and abs(rate - 1 / 512) < 6e-4
+    assert abs(rate * build.RECHECK_ROUNDS * C.N_VECTORS - round(rate * build.RECHECK_ROUNDS * C.N_VECTORS)) < 1e-6
